@@ -385,6 +385,7 @@
 │   │   │   │           │   │       ├── dev
 │   │   │   │           │   │       │   └── DevProfileScreen.kt
 │   │   │   │           │   │       ├── dialog
+│   │   │   │           │   │       │   ├── HostsCheckDialog.kt
 │   │   │   │           │   │       │   ├── RootRecommendationDialog.kt
 │   │   │   │           │   │       │   └── UpdateAvailableDialog.kt
 │   │   │   │           │   │       ├── dispenser
@@ -580,6 +581,7 @@
 │   │   │   │           │   │   ├── AppLockAuthenticator.kt
 │   │   │   │           │   │   ├── CertUtil.kt
 │   │   │   │           │   │   ├── CommonUtil.kt
+│   │   │   │           │   │   ├── HostsBlockerChecker.kt
 │   │   │   │           │   │   ├── IFlavouredUtil.kt
 │   │   │   │           │   │   ├── NotificationUtil.kt
 │   │   │   │           │   │   ├── PackageUtil.kt
@@ -1097,5 +1099,5 @@
 ├── summery_for_AI.md
 └── updates.json
 
-275 directories, 819 files
+275 directories, 821 files
 ```

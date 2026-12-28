@@ -1,3 +1,967 @@
+## 📅 עדכון: 2026-12-28 15:07:41 UTC
+**הודעת קומיט:** Add hosts blocker checker and automatic root unblocker
+**קוד שינוי:** `f77da8540cae72b543d9f29ba54472308ad708de`
+
+### 📂 קבצים שהושפעו:
+M	app/src/main/java/com/aurora/store/ComposeActivity.kt
+A	app/src/main/java/com/aurora/store/compose/ui/dialog/HostsCheckDialog.kt
+M	app/src/main/java/com/aurora/store/compose/ui/preferences/network/NetworkPreferenceScreen.kt
+A	app/src/main/java/com/aurora/store/util/HostsBlockerChecker.kt
+M	app/src/main/java/com/aurora/store/util/Preferences.kt
+
+### 📝 פירוט השינויים (Diff):
+```diff
+diff --git a/app/src/main/java/com/aurora/store/ComposeActivity.kt b/app/src/main/java/com/aurora/store/ComposeActivity.kt
+index 2f71a0e..02cde87 100644
+--- a/app/src/main/java/com/aurora/store/ComposeActivity.kt
++++ b/app/src/main/java/com/aurora/store/ComposeActivity.kt
+@@ -37,6 +37,7 @@ import com.aurora.store.compose.composition.UI
+ import com.aurora.store.compose.navigation.NavDisplay
+ import com.aurora.store.compose.navigation.Screen
+ import com.aurora.store.compose.theme.AuroraTheme
++import com.aurora.store.compose.ui.dialog.HostsCheckDialog
+ import com.aurora.store.compose.ui.dialog.RootRecommendationDialog
+ import com.aurora.store.compose.ui.dialog.UpdateAvailableDialog
+ import com.aurora.store.compose.ui.lock.AppLockScreen
+@@ -48,6 +49,8 @@ import com.aurora.store.data.model.NetworkStatus
+ import com.aurora.store.data.providers.NetworkProvider
+ import com.aurora.store.data.receiver.MigrationReceiver
+ import com.aurora.store.util.AppLockAuthenticator
++import com.aurora.store.util.HostsBlockerChecker
++import com.aurora.store.util.HostsCheckResult
+ import com.aurora.store.util.PackageUtil
+ import com.aurora.store.util.Preferences
+ import dagger.hilt.android.AndroidEntryPoint
+@@ -108,6 +111,9 @@ class ComposeActivity : FragmentActivity() {
+ 
+                 var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
+                 var showRootPrompt by remember { mutableStateOf(false) }
++                var hostsCheckResult by remember { mutableStateOf<HostsCheckResult?>(null) }
++                var isFixingHosts by remember { mutableStateOf(false) }
++                var hostsStatusMessage by remember { mutableStateOf<String?>(null) }
+                 var isShizukuAvailable by remember { mutableStateOf(false) }
+ 
+                 LaunchedEffect(Unit) {
+@@ -137,6 +143,21 @@ class ComposeActivity : FragmentActivity() {
+                     }
+                 }
+ 
++                // בדיקה מהירה של קובץ hosts במקביל (לא ממתין לפסק זמן של בדיקת עדכונים מ-GitHub)
++                LaunchedEffect(Unit) {
++                    withContext(Dispatchers.IO) {
++                        val hostsCheck = HostsBlockerChecker.checkHosts(this@ComposeActivity)
++                        val dismissedHash = Preferences.getString(
++                            this@ComposeActivity,
++                            Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
++                            ""
++                        )
++                        if (hostsCheck.readable && hostsCheck.hasRequiredBlocks && hostsCheck.fingerprint != dismissedHash) {
++                            hostsCheckResult = hostsCheck
++                        }
++                    }
++                }
++
+                 availableUpdate?.let { release ->
+                     UpdateAvailableDialog(
+                         releaseInfo = release,
+@@ -175,6 +196,63 @@ class ComposeActivity : FragmentActivity() {
+                     )
+                 }
+ 
++                // מציג אזהרת קובץ hosts רק אם אין דיאלוג עדכון או Root פתוח כרגע
++                val activeHostsCheck = hostsCheckResult
++                if (availableUpdate == null && !showRootPrompt && activeHostsCheck != null) {
++                    HostsCheckDialog(
++                        result = activeHostsCheck,
++                        isManualCheck = false,
++                        isFixing = isFixingHosts,
++                        statusMessage = hostsStatusMessage,
++                        onFixWithRoot = {
++                            if (isFixingHosts) return@HostsCheckDialog
++                            isFixingHosts = true
++                            hostsStatusMessage = null
++                            lifecycleScope.launch {
++                                val fixRes = withContext(Dispatchers.IO) {
++                                    HostsBlockerChecker.unblockHosts(this@ComposeActivity)
++                                }
++                                isFixingHosts = false
++                                hostsStatusMessage = fixRes.message
++                                fixRes.updatedCheck?.let { updated ->
++                                    hostsCheckResult = updated
++                                    if (updated.blockedEntries.isEmpty()) {
++                                        Preferences.putString(
++                                            this@ComposeActivity,
++                                            Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
++                                            ""
++                                        )
++                                    }
++                                }
++                                android.widget.Toast.makeText(
++                                    this@ComposeActivity,
++                                    fixRes.message,
++                                    android.widget.Toast.LENGTH_LONG
++                                ).show()
++                            }
++                        },
++                        onRecheck = {
++                            lifecycleScope.launch {
++                                val rechecked = withContext(Dispatchers.IO) {
++                                    HostsBlockerChecker.checkHosts(this@ComposeActivity, forceCheckRoot = true)
++                                }
++                                hostsCheckResult = rechecked
++                            }
++                        },
++                        onDismiss = {
++                            if (activeHostsCheck.blockedEntries.isNotEmpty()) {
++                                Preferences.putString(
++                                    this@ComposeActivity,
++                                    Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
++                                    activeHostsCheck.fingerprint
++                                )
++                            }
++                            hostsCheckResult = null
++                            hostsStatusMessage = null
++                        }
++                    )
++                }
++
+                 // Keep FLAG_SECURE on until unlocked; auto-prompt while authenticating
+                 LaunchedEffect(lockState) {
+                     when (lockState) {
+diff --git a/app/src/main/java/com/aurora/store/compose/ui/dialog/HostsCheckDialog.kt b/app/src/main/java/com/aurora/store/compose/ui/dialog/HostsCheckDialog.kt
+new file mode 100644
+index 0000000..fd1e41e
+--- /dev/null
++++ b/app/src/main/java/com/aurora/store/compose/ui/dialog/HostsCheckDialog.kt
+@@ -0,0 +1,250 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Aurora OSS
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package com.aurora.store.compose.ui.dialog
++
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.Context
++import android.widget.Toast
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.Button
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontFamily
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import com.aurora.store.util.HostsCheckResult
++
++@Composable
++fun HostsCheckDialog(
++    result: HostsCheckResult,
++    isManualCheck: Boolean,
++    isFixing: Boolean = false,
++    statusMessage: String? = null,
++    onFixWithRoot: () -> Unit,
++    onRecheck: () -> Unit,
++    onDismiss: () -> Unit
++) {
++    val context = LocalContext.current
++    val hasBlocks = result.blockedEntries.isNotEmpty()
++    val requiredCount = result.blockedEntries.count { it.required }
++
++    val title = when {
++        !result.readable -> "שגיאה בבדיקת קובץ hosts"
++        !hasBlocks -> "קובץ hosts תקין"
++        requiredCount > 0 -> "נמצאו חסימות בקובץ hosts"
++        else -> "נמצאו חסימות אופציונליות"
++    }
++
++    AlertDialog(
++        onDismissRequest = { if (!isFixing) onDismiss() },
++        title = {
++            Text(text = title)
++        },
++        text = {
++            Column(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .heightIn(max = 360.dp)
++                    .verticalScroll(rememberScrollState())
++            ) {
++                if (!result.readable) {
++                    Text(
++                        text = result.errorMessage ?: "לא ניתן היה לקרוא את קובץ ה-hosts במכשיר.",
++                        style = MaterialTheme.typography.bodyMedium,
++                        color = MaterialTheme.colorScheme.error
++                    )
++                } else if (!hasBlocks) {
++                    Text(
++                        text = "לא נמצאו כתובות שחוסמות את Aurora Store מתוך ${result.checkedDomainsCount} כתובות שנבדקו (GitHub, רשימה לבנה, Google Play ועוד).",
++                        style = MaterialTheme.typography.bodyMedium
++                    )
++                    result.hostsFilePath?.let { path ->
++                        Spacer(modifier = Modifier.height(8.dp))
++                        Text(
++                            text = "נתיב שנבדק: $path${if (result.isSystemlessHosts) " (Magisk Systemless)" else ""}",
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant
++                        )
++                    }
++                } else {
++                    Text(
++                        text = "נמצאו ${result.blockedEntries.size} כתובות חסומות בקובץ ה-hosts שעלולות לשבש חלק מהתכונות של Aurora Store (כגון רשימה לבנה, עדכונים או הורדת אפליקציות).",
++                        style = MaterialTheme.typography.bodyMedium
++                    )
++                    result.hostsFilePath?.let { path ->
++                        Spacer(modifier = Modifier.height(4.dp))
++                        Text(
++                            text = "קובץ: $path${if (result.isSystemlessHosts) " (Magisk Systemless)" else ""}",
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant
++                        )
++                    }
++                    Spacer(modifier = Modifier.height(10.dp))
++
++                    result.blockedEntries.forEachIndexed { index, entry ->
++                        if (index > 0) {
++                            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
++                        }
++                        Surface(
++                            shape = RoundedCornerShape(8.dp),
++                            color = if (entry.required) {
++                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
++                            } else {
++                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
++                            },
++                            modifier = Modifier.fillMaxWidth()
++                        ) {
++                            Column(modifier = Modifier.padding(10.dp)) {
++                                Row(
++                                    modifier = Modifier.fillMaxWidth(),
++                                    verticalAlignment = Alignment.CenterVertically
++                                ) {
++                                    Text(
++                                        text = entry.host,
++                                        style = MaterialTheme.typography.bodyMedium.copy(
++                                            fontFamily = FontFamily.Monospace,
++                                            fontWeight = FontWeight.SemiBold
++                                        ),
++                                        modifier = Modifier.weight(1f)
++                                    )
++                                    Spacer(modifier = Modifier.width(6.dp))
++                                    Text(
++                                        text = if (entry.required) "חובה" else "אופציונלי",
++                                        style = MaterialTheme.typography.labelSmall,
++                                        color = if (entry.required) {
++                                            MaterialTheme.colorScheme.error
++                                        } else {
++                                            MaterialTheme.colorScheme.onSurfaceVariant
++                                        }
++                                    )
++                                }
++                                Spacer(modifier = Modifier.height(2.dp))
++                                Text(
++                                    text = entry.description,
++                                    style = MaterialTheme.typography.bodySmall
++                                )
++                                Text(
++                                    text = "שורה ${entry.lineNumber}: ${entry.ip} ${entry.host}",
++                                    style = MaterialTheme.typography.labelSmall.copy(
++                                        fontFamily = FontFamily.Monospace
++                                    ),
++                                    color = MaterialTheme.colorScheme.onSurfaceVariant
++                                )
++                            }
++                        }
++                    }
++
++                    if (!result.hasRoot) {
++                        Spacer(modifier = Modifier.height(10.dp))
++                        Text(
++                            text = "לא זוהתה גישת Root — ניתן להעתיק את הרשימה ולהסיר את השורות האלו ידנית מקובץ ה-hosts (או להשתמש במודול Systemless Hosts).",
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant
++                        )
++                    }
++                }
++
++                if (!statusMessage.isNullOrBlank()) {
++                    Spacer(modifier = Modifier.height(12.dp))
++                    Surface(
++                        shape = RoundedCornerShape(8.dp),
++                        color = MaterialTheme.colorScheme.secondaryContainer,
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text(
++                            text = statusMessage,
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSecondaryContainer,
++                            modifier = Modifier.padding(10.dp)
++                        )
++                    }
++                }
++            }
++        },
++        confirmButton = {
++            Column(modifier = Modifier.fillMaxWidth()) {
++                if (hasBlocks && result.hasRoot) {
++                    Button(
++                        onClick = onFixWithRoot,
++                        enabled = !isFixing,
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        if (isFixing) {
++                            CircularProgressIndicator(
++                                modifier = Modifier.size(18.dp),
++                                strokeWidth = 2.dp,
++                                color = MaterialTheme.colorScheme.onPrimary
++                            )
++                            Spacer(modifier = Modifier.width(8.dp))
++                            Text(text = "מסיר חסימות...")
++                        } else {
++                            Text(text = "הסר חסימות אוטומטית (Root)")
++                        }
++                    }
++                    Spacer(modifier = Modifier.height(6.dp))
++                }
++                if (hasBlocks) {
++                    OutlinedButton(
++                        onClick = {
++                            val textToCopy = result.blockedEntries.joinToString("\n") {
++                                "${it.ip} ${it.host} # ${it.description}"
++                            }
++                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
++                            clipboard?.setPrimaryClip(ClipData.newPlainText("Aurora blocked hosts", textToCopy))
++                            Toast.makeText(context, "רשימת הכתובות החסומות הועתקה", Toast.LENGTH_SHORT).show()
++                        },
++                        enabled = !isFixing,
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text(text = "העתק רשימת חסימות")
++                    }
++                }
++                if (isManualCheck) {
++                    if (hasBlocks) {
++                        Spacer(modifier = Modifier.height(6.dp))
++                    }
++                    OutlinedButton(
++                        onClick = onRecheck,
++                        enabled = !isFixing,
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text(text = "בדוק שוב")
++                    }
++                }
++            }
++        },
++        dismissButton = {
++            TextButton(
++                onClick = onDismiss,
++                enabled = !isFixing
++            ) {
++                Text(text = if (isManualCheck || !hasBlocks) "סגור" else "התעלם מהתראה זו")
++            }
++        }
++    )
++}
+diff --git a/app/src/main/java/com/aurora/store/compose/ui/preferences/network/NetworkPreferenceScreen.kt b/app/src/main/java/com/aurora/store/compose/ui/preferences/network/NetworkPreferenceScreen.kt
+index 9d5d4bf..aa2738c 100644
+--- a/app/src/main/java/com/aurora/store/compose/ui/preferences/network/NetworkPreferenceScreen.kt
++++ b/app/src/main/java/com/aurora/store/compose/ui/preferences/network/NetworkPreferenceScreen.kt
+@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+@@ -47,7 +48,14 @@ import com.aurora.store.R
+ import com.aurora.store.compose.composable.TopAppBar
+ import com.aurora.store.compose.navigation.Destination
+ import com.aurora.store.compose.preview.ThemePreviewProvider
++import android.widget.Toast
+ import com.aurora.store.compose.ui.commons.ForceRestartDialog
++import com.aurora.store.compose.ui.dialog.HostsCheckDialog
++import com.aurora.store.util.HostsBlockerChecker
++import com.aurora.store.util.HostsCheckResult
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import com.aurora.store.util.CommonUtil
+ import com.aurora.store.util.PackageUtil
+ import com.aurora.store.util.Preferences
+@@ -107,6 +115,61 @@ private fun ScreenContent(
+     var showProxyDialog by remember { mutableStateOf(false) }
+     var showVendingDialog by remember { mutableStateOf(false) }
+     var showForceRestartDialog by remember { mutableStateOf(false) }
++    var isCheckingHosts by remember { mutableStateOf(false) }
++    var isFixingHosts by remember { mutableStateOf(false) }
++    var hostsCheckResult by remember { mutableStateOf<HostsCheckResult?>(null) }
++    var hostsStatusMessage by remember { mutableStateOf<String?>(null) }
++    val scope = rememberCoroutineScope()
++
++    fun runHostsCheck() {
++        if (isCheckingHosts) return
++        isCheckingHosts = true
++        hostsStatusMessage = null
++        scope.launch {
++            val res = withContext(Dispatchers.IO) {
++                HostsBlockerChecker.checkHosts(context, forceCheckRoot = true)
++            }
++            isCheckingHosts = false
++            hostsCheckResult = res
++        }
++    }
++
++    hostsCheckResult?.let { hostsRes ->
++        HostsCheckDialog(
++            result = hostsRes,
++            isManualCheck = true,
++            isFixing = isFixingHosts,
++            statusMessage = hostsStatusMessage,
++            onFixWithRoot = {
++                if (isFixingHosts) return@HostsCheckDialog
++                isFixingHosts = true
++                hostsStatusMessage = null
++                scope.launch {
++                    val fixRes = withContext(Dispatchers.IO) {
++                        HostsBlockerChecker.unblockHosts(context)
++                    }
++                    isFixingHosts = false
++                    hostsStatusMessage = fixRes.message
++                    fixRes.updatedCheck?.let { updated ->
++                        hostsCheckResult = updated
++                        if (updated.blockedEntries.isEmpty()) {
++                            Preferences.putString(
++                                context,
++                                Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
++                                ""
++                            )
++                        }
++                    }
++                    Toast.makeText(context, fixRes.message, Toast.LENGTH_LONG).show()
++                }
++            },
++            onRecheck = { runHostsCheck() },
++            onDismiss = {
++                hostsCheckResult = null
++                hostsStatusMessage = null
++            }
++        )
++    }
+ 
+     if (showForceRestartDialog) {
+         ForceRestartDialog(
+@@ -173,6 +236,18 @@ private fun ScreenContent(
+                     supportingContent = { Text(stringResource(R.string.pref_network_proxy_desc)) }
+                 )
+             }
++            item {
++                ListItem(
++                    modifier = Modifier.clickable { runHostsCheck() },
++                    headlineContent = { Text("בדיקת קובץ hosts") },
++                    supportingContent = {
++                        Text(
++                            if (isCheckingHosts) "בודק את קובץ ה-hosts..."
++                            else "וידוא שאין כתובות שחוסמות את Aurora (GitHub, Google Play, רשימה לבנה)"
++                        )
++                    }
++                )
++            }
+             item { HorizontalDivider() }
+             item {
+                 ListItem(headlineContent = { Text(stringResource(R.string.pref_common_extra)) })
+diff --git a/app/src/main/java/com/aurora/store/util/HostsBlockerChecker.kt b/app/src/main/java/com/aurora/store/util/HostsBlockerChecker.kt
+new file mode 100644
+index 0000000..d6eb729
+--- /dev/null
++++ b/app/src/main/java/com/aurora/store/util/HostsBlockerChecker.kt
+@@ -0,0 +1,448 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Aurora OSS
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package com.aurora.store.util
++
++import android.content.Context
++import android.util.Log
++import com.aurora.store.data.installer.AppInstaller
++import com.topjohnwu.superuser.Shell
++import java.io.File
++import java.net.URI
++import java.security.MessageDigest
++import java.util.Locale
++
++data class WatchedHostDomain(
++    val host: String,
++    val description: String,
++    val required: Boolean = true
++)
++
++data class BlockedHostEntry(
++    val lineNumber: Int,
++    val ip: String,
++    val host: String,
++    val rawLine: String,
++    val description: String,
++    val required: Boolean
++)
++
++data class HostsCheckResult(
++    val hostsFilePath: String?,
++    val isSystemlessHosts: Boolean,
++    val readable: Boolean,
++    val errorMessage: String? = null,
++    val blockedEntries: List<BlockedHostEntry> = emptyList(),
++    val hasRoot: Boolean = false,
++    val checkedDomainsCount: Int = 0,
++    val fingerprint: String = ""
++) {
++    val hasRequiredBlocks: Boolean
++        get() = blockedEntries.any { it.required }
++}
++
++data class HostsFixResult(
++    val success: Boolean,
++    val message: String,
++    val backupPath: String? = null,
++    val updatedCheck: HostsCheckResult? = null
++)
++
++object HostsBlockerChecker {
++    private const val TAG = "HostsBlockerChecker"
++    private const val UNBLOCKED_PREFIX = "# [AuroraStore unblocked] "
++    private const val BACKUP_PATH = "/data/local/tmp/hosts.aurora.bak"
++    private const val SYSTEMLESS_HOSTS_PATH = "/data/adb/modules/hosts/system/etc/hosts"
++
++    private val SINKHOLE_IPS = setOf(
++        "0.0.0.0",
++        "127.0.0.1",
++        "127.0.1.1",
++        "::",
++        "::1",
++        "0:0:0:0:0:0:0:0",
++        "0:0:0:0:0:0:0:1"
++    )
++
++    private val CORE_WATCHED_DOMAINS = listOf(
++        // GitHub & updates / whitelist / patched apps
++        WatchedHostDomain("github.com", "גיטהאב — הורדת עדכונים ואפליקציות מותאמות", required = true),
++        WatchedHostDomain("api.github.com", "GitHub API — בדיקת עדכונים לאורורה", required = true),
++        WatchedHostDomain("raw.githubusercontent.com", "GitHub Raw — רשימה לבנה ומקורות אפליקציות", required = true),
++        WatchedHostDomain("objects.githubusercontent.com", "GitHub Objects — הורדת קבצי APK", required = true),
++        WatchedHostDomain("release-assets.githubusercontent.com", "GitHub Release Assets — הורדת גרסאות שחרור", required = true),
++        WatchedHostDomain("codeload.github.com", "GitHub Codeload — משאבים מגיטהאב", required = true),
++
++        // Aurora services & whitelist requests
++        WatchedHostDomain("aurora-whitelist-chi.vercel.app", "שליחת בקשות להוספת אפליקציות לחנות", required = true),
++        WatchedHostDomain("auroraoss.com", "שרת התחברות אנונימית ל-Aurora (Dispenser)", required = true),
++
++        // Google Play & icons
++        WatchedHostDomain("android.clients.google.com", "חנות Google Play (API ואימות)", required = true),
++        WatchedHostDomain("play.google.com", "Google Play Web וחיפוש אפליקציות", required = true),
++        WatchedHostDomain("www.googleapis.com", "שירותי אימות Google API", required = true),
++        WatchedHostDomain("accounts.google.com", "התחברות לחשבון Google", required = true),
++        WatchedHostDomain("play-lh.googleusercontent.com", "טעינת אייקונים וצילומי מסך", required = true),
++        WatchedHostDomain("play-apps-features.googleusercontent.com", "טעינת תמונות קטגוריות", required = true),
++
++        // Optional metadata
++        WatchedHostDomain("reports.exodus-privacy.eu.org", "דוחות פרטיות (Exodus)", required = false),
++        WatchedHostDomain("plexus.techlore.tech", "בדיקת תאימות (Plexus)", required = false)
++    )
++
++    fun buildWatchedDomains(context: Context): List<WatchedHostDomain> {
++        val map = LinkedHashMap<String, WatchedHostDomain>()
++        CORE_WATCHED_DOMAINS.forEach { domain ->
++            map[domain.host.lowercase(Locale.ROOT)] = domain
++        }
++
++        val dispensers = Preferences.getStringSet(context, Preferences.PREFERENCE_DISPENSER_URLS)
++        dispensers.forEach { url ->
++            extractHost(url)?.let { host ->
++                val normalized = host.lowercase(Locale.ROOT)
++                if (normalized !in map) {
++                    map[normalized] = WatchedHostDomain(
++                        host = normalized,
++                        description = "שרת Dispenser מותאם אישית",
++                        required = true
++                    )
++                }
++            }
++        }
++
++        return map.values.toList()
++    }
++
++    private fun extractHost(url: String): String? = try {
++        val uri = URI(url.trim())
++        uri.host?.takeIf { it.isNotBlank() }
++    } catch (_: Exception) {
++        null
++    }
++
++    private fun findHostsPath(canCheckRoot: Boolean): Pair<String, Boolean> {
++        val systemless = File(SYSTEMLESS_HOSTS_PATH)
++        val systemlessExists = systemless.exists() || (
++            canCheckRoot && Shell.cmd("test -f $SYSTEMLESS_HOSTS_PATH && echo YES")
++                .exec().out.any { it.trim() == "YES" }
++        )
++        if (systemlessExists) {
++            return SYSTEMLESS_HOSTS_PATH to true
++        }
++        val sysHosts = File("/system/etc/hosts")
++        if (sysHosts.exists() || sysHosts.canRead()) {
++            return sysHosts.absolutePath to false
++        }
++        val etcHosts = File("/etc/hosts")
++        if (etcHosts.exists() || etcHosts.canRead()) {
++            return etcHosts.absolutePath to false
++        }
++        return "/system/etc/hosts" to false
++    }
++
++    private fun readHostsLines(path: String, checkRoot: Boolean): Pair<List<String>?, String?> {
++        try {
++            val file = File(path)
++            if (file.exists() && file.canRead()) {
++                return file.readLines(Charsets.UTF_8) to null
++            }
++        } catch (e: Exception) {
++            Log.w(TAG, "Direct read failed for $path: ${e.message}")
++        }
++
++        if (checkRoot) {
++            return try {
++                val res = Shell.cmd("cat \"$path\"").exec()
++                if (res.isSuccess) {
++                    res.out to null
++                } else {
++                    null to (res.err.joinToString("\n").ifBlank { "לא ניתן לקרוא את קובץ ה-hosts" })
++                }
++            } catch (e: Exception) {
++                null to (e.message ?: "שגיאה בקריאת קובץ hosts דרך Root")
++            }
++        }
++
++        return null to "לא ניתן לקרוא את קובץ ה-hosts"
++    }
++
++    fun checkHosts(context: Context, forceCheckRoot: Boolean = false): HostsCheckResult {
++        val watched = buildWatchedDomains(context)
++        val watchedMap = watched.associateBy { it.host.lowercase(Locale.ROOT) }
++
++        val systemlessReadable = File(SYSTEMLESS_HOSTS_PATH).let {
++            it.exists() && it.canRead()
++        }
++        val initialPath = when {
++            systemlessReadable -> SYSTEMLESS_HOSTS_PATH
++            File("/system/etc/hosts").exists() -> "/system/etc/hosts"
++            File("/etc/hosts").exists() -> "/etc/hosts"
++            else -> "/system/etc/hosts"
++        }
++
++        var (lines, err) = readHostsLines(initialPath, checkRoot = false)
++        var resolvedPath = initialPath
++        var isSystemless = systemlessReadable
++        var hasRoot = false
++
++        if (lines == null || forceCheckRoot) {
++            hasRoot = try {
++                AppInstaller.hasRootAccess()
++            } catch (_: Exception) {
++                false
++            }
++            if (hasRoot) {
++                val (rootPath, rootSystemless) = findHostsPath(canCheckRoot = true)
++                resolvedPath = rootPath
++                isSystemless = rootSystemless
++                val rootRead = readHostsLines(resolvedPath, checkRoot = true)
++                lines = rootRead.first
++                err = rootRead.second
++            }
++        }
++
++        if (lines == null) {
++            return HostsCheckResult(
++                hostsFilePath = resolvedPath,
++                isSystemlessHosts = isSystemless,
++                readable = false,
++                errorMessage = err ?: "קובץ ה-hosts אינו זמין לקריאה",
++                hasRoot = hasRoot,
++                checkedDomainsCount = watched.size
++            )
++        }
++
++        val blocked = mutableListOf<BlockedHostEntry>()
++        lines.forEachIndexed { idx, rawLine ->
++            val trimmed = rawLine.trim()
++            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEachIndexed
++
++            val withoutComment = trimmed.substringBefore('#').trim()
++            if (withoutComment.isEmpty()) return@forEachIndexed
++
++            val tokens = withoutComment.split(Regex("\\s+"))
++            if (tokens.size < 2) return@forEachIndexed
++
++            val ip = tokens[0].lowercase(Locale.ROOT)
++            if (ip !in SINKHOLE_IPS) return@forEachIndexed
++
++            for (i in 1 until tokens.size) {
++                val entryHost = tokens[i].lowercase(Locale.ROOT)
++                val matched = matchWatchedDomains(entryHost, watchedMap)
++                matched.forEach { domain ->
++                    blocked.add(
++                        BlockedHostEntry(
++                            lineNumber = idx + 1,
++                            ip = ip,
++                            host = domain.host,
++                            rawLine = rawLine,
++                            description = domain.description,
++                            required = domain.required
++                        )
++                    )
++                }
++            }
++        }
++
++        val uniqueBlocked = blocked.distinctBy { "${it.ip}:${it.host}" }
++
++        if (!hasRoot && uniqueBlocked.isNotEmpty()) {
++            hasRoot = try {
++                AppInstaller.hasRootAccess()
++            } catch (_: Exception) {
++                false
++            }
++            if (hasRoot) {
++                val (rootPath, rootSystemless) = findHostsPath(canCheckRoot = true)
++                resolvedPath = rootPath
++                isSystemless = rootSystemless
++            }
++        }
++
++        val fingerprint = computeFingerprint(uniqueBlocked)
++
++        return HostsCheckResult(
++            hostsFilePath = resolvedPath,
++            isSystemlessHosts = isSystemless,
++            readable = true,
++            blockedEntries = uniqueBlocked,
++            hasRoot = hasRoot,
++            checkedDomainsCount = watched.size,
++            fingerprint = fingerprint
++        )
++    }
++
++    private fun matchWatchedDomains(
++        hostsEntry: String,
++        watchedMap: Map<String, WatchedHostDomain>
++    ): List<WatchedHostDomain> {
++        watchedMap[hostsEntry]?.let { return listOf(it) }
++
++        if (hostsEntry.startsWith("*.")) {
++            val suffix = hostsEntry.removePrefix("*.").lowercase(Locale.ROOT)
++            return watchedMap.values.filter { watched ->
++                val h = watched.host.lowercase(Locale.ROOT)
++                h == suffix || h.endsWith(".$suffix")
++            }
++        }
++        return emptyList()
++    }
++
++    private fun computeFingerprint(entries: List<BlockedHostEntry>): String {
++        if (entries.isEmpty()) return ""
++        val key = entries
++            .map { "${it.ip}:${it.host.lowercase(Locale.ROOT)}" }
++            .sorted()
++            .joinToString("|")
++        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
++        return digest.joinToString("") { "%02x".format(it) }.take(16)
++    }
++
++    fun unblockHosts(context: Context): HostsFixResult {
++        val hasRoot = try {
++            AppInstaller.hasRootAccess()
++        } catch (_: Exception) {
++            false
++        }
++        if (!hasRoot) {
++            return HostsFixResult(
++                success = false,
++                message = "אין הרשאת Root במכשיר — לא ניתן לערוך את קובץ ה-hosts אוטומטית."
++            )
++        }
++
++        val watchedMap = buildWatchedDomains(context).associateBy { it.host.lowercase(Locale.ROOT) }
++        val (targetPath, isSystemless) = findHostsPath(canCheckRoot = true)
++        val (lines, readErr) = readHostsLines(targetPath, checkRoot = true)
++        if (lines == null) {
++            return HostsFixResult(
++                success = false,
++                message = "כשל בקריאת קובץ hosts: ${readErr ?: "שגיאה לא ידועה"}"
++            )
++        }
++
++        var changedCount = 0
++        val newLines = mutableListOf<String>()
++
++        for (rawLine in lines) {
++            val trimmed = rawLine.trim()
++            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
++                newLines.add(rawLine)
++                continue
++            }
++
++            val codePart = rawLine.substringBefore('#')
++            val commentPart = if (rawLine.contains('#')) "#" + rawLine.substringAfter('#') else ""
++            val trimmedCode = codePart.trim()
++            val tokens = trimmedCode.split(Regex("\\s+"))
++
++            if (tokens.size < 2 || tokens[0].lowercase(Locale.ROOT) !in SINKHOLE_IPS) {
++                newLines.add(rawLine)
++                continue
++            }
++
++            val ipToken = tokens[0]
++            val keptHosts = mutableListOf<String>()
++            val removedHosts = mutableListOf<String>()
++
++            for (i in 1 until tokens.size) {
++                val tokenHost = tokens[i]
++                val matched = matchWatchedDomains(tokenHost.lowercase(Locale.ROOT), watchedMap)
++                if (matched.isNotEmpty()) {
++                    removedHosts.add(tokenHost)
++                } else {
++                    keptHosts.add(tokenHost)
++                }
++            }
++
++            if (removedHosts.isEmpty()) {
++                newLines.add(rawLine)
++            } else {
++                changedCount += removedHosts.size
++                if (keptHosts.isEmpty()) {
++                    newLines.add("$UNBLOCKED_PREFIX$rawLine")
++                } else {
++                    val keptLine = buildString {
++                        append(ipToken)
++                        append(' ')
++                        append(keptHosts.joinToString(" "))
++                        if (commentPart.isNotEmpty()) {
++                            append(' ')
++                            append(commentPart)
++                        }
++                    }
++                    newLines.add(keptLine)
++                    newLines.add("$UNBLOCKED_PREFIX$ipToken ${removedHosts.joinToString(" ")}")
++                }
++            }
++        }
++
++        if (changedCount == 0) {
++            val recheck = checkHosts(context, forceCheckRoot = true)
++            return HostsFixResult(
++                success = true,
++                message = "לא נמצאו שורות חסימה רלוונטיות ל-Aurora להסרה.",
++                updatedCheck = recheck
++            )
++        }
++
++        val tempFile = File(context.cacheDir, "hosts_aurora_patched.tmp")
++        return try {
++            tempFile.writeText(newLines.joinToString("\n") + "\n", Charsets.UTF_8)
++
++            val backupRes = Shell.cmd("cp \"$targetPath\" \"$BACKUP_PATH\"").exec()
++            if (!backupRes.isSuccess) {
++                Log.w(TAG, "Backup failed: ${backupRes.err.joinToString("\n")}")
++            }
++
++            val writeCmd = if (isSystemless) {
++                "cp \"${tempFile.absolutePath}\" \"$targetPath\" && chmod 644 \"$targetPath\" && chown 0:0 \"$targetPath\" && (chcon u:object_r:system_file:s0 \"$targetPath\" 2>/dev/null || true)"
++            } else {
++                val mountPoint = if (targetPath.startsWith("/system/")) "/system" else "/"
++                "(mount -o rw,remount $mountPoint 2>/dev/null || mount -o rw,remount / 2>/dev/null) && " +
++                    "cp \"${tempFile.absolutePath}\" \"$targetPath\" && " +
++                    "chmod 644 \"$targetPath\" && chown 0:0 \"$targetPath\" && " +
++                    "(chcon u:object_r:system_file:s0 \"$targetPath\" 2>/dev/null || true) && " +
++                    "(mount -o ro,remount $mountPoint 2>/dev/null || true)"
++            }
++
++            val writeRes = Shell.cmd(writeCmd).exec()
++            if (!writeRes.isSuccess) {
++                val errText = writeRes.err.joinToString("\n").ifBlank { "המחיצה לקריאה בלבד" }
++                return HostsFixResult(
++                    success = false,
++                    message = "לא ניתן לכתוב לקובץ $targetPath ($errText). אם יש לך Magisk, הפעל את המודול Systemless Hosts ונסה שוב."
++                )
++            }
++
++            val updated = checkHosts(context, forceCheckRoot = true)
++            if (updated.blockedEntries.isEmpty()) {
++                HostsFixResult(
++                    success = true,
++                    message = "הוסרו $changedCount חסימות בהצלחה! נשמר גיבוי ב-$BACKUP_PATH.",
++                    backupPath = BACKUP_PATH,
++                    updatedCheck = updated
++                )
++            } else {
++                HostsFixResult(
++                    success = false,
++                    message = "הוסרו $changedCount שורות, אך עדיין נותרו ${updated.blockedEntries.size} חסימות פעילות.",
++                    backupPath = BACKUP_PATH,
++                    updatedCheck = updated
++                )
++            }
++        } catch (e: Exception) {
++            HostsFixResult(
++                success = false,
++                message = "שגיאה בעת עדכון קובץ hosts: ${e.message ?: "שגיאה לא ידועה"}"
++            )
++        } finally {
++            try {
++                if (tempFile.exists()) tempFile.delete()
++            } catch (_: Exception) {
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/aurora/store/util/Preferences.kt b/app/src/main/java/com/aurora/store/util/Preferences.kt
+index 4300d97..9e1e975 100644
+--- a/app/src/main/java/com/aurora/store/util/Preferences.kt
++++ b/app/src/main/java/com/aurora/store/util/Preferences.kt
+@@ -46,6 +46,7 @@ object Preferences {
+     const val PREFERENCE_DEFAULT_SELECTED_TAB = "PREFERENCE_DEFAULT_SELECTED_TAB"
+     const val PREFERENCE_INTRO = "PREFERENCE_INTRO"
+     const val PREFERENCE_ROOT_INSTALLER_PROMPTED = "PREFERENCE_ROOT_INSTALLER_PROMPTED"
++    const val PREFERENCE_HOSTS_CHECK_DISMISSED_HASH = "PREFERENCE_HOSTS_CHECK_DISMISSED_HASH"
+     // התוספת של ה-AI בשביל עדכוני הבטא
+     const val PREFERENCE_INCLUDE_BETA_UPDATES = "PREFERENCE_INCLUDE_BETA_UPDATES"
+ 
+```
+
+---
+
 ## 📅 עדכון: 2026-10-21 22:56:50 UTC
 **הודעת קומיט:** Add root access checks and update dialogs
 **קוד שינוי:** `761c6546c8fe28a68be72c32a698ae781a8c08b2`
