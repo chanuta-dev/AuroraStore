@@ -37,6 +37,7 @@ import com.aurora.store.compose.composition.UI
 import com.aurora.store.compose.navigation.NavDisplay
 import com.aurora.store.compose.navigation.Screen
 import com.aurora.store.compose.theme.AuroraTheme
+import com.aurora.store.compose.ui.dialog.HostsCheckDialog
 import com.aurora.store.compose.ui.dialog.RootRecommendationDialog
 import com.aurora.store.compose.ui.dialog.UpdateAvailableDialog
 import com.aurora.store.compose.ui.lock.AppLockScreen
@@ -48,6 +49,8 @@ import com.aurora.store.data.model.NetworkStatus
 import com.aurora.store.data.providers.NetworkProvider
 import com.aurora.store.data.receiver.MigrationReceiver
 import com.aurora.store.util.AppLockAuthenticator
+import com.aurora.store.util.HostsBlockerChecker
+import com.aurora.store.util.HostsCheckResult
 import com.aurora.store.util.PackageUtil
 import com.aurora.store.util.Preferences
 import dagger.hilt.android.AndroidEntryPoint
@@ -108,6 +111,9 @@ class ComposeActivity : FragmentActivity() {
 
                 var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
                 var showRootPrompt by remember { mutableStateOf(false) }
+                var hostsCheckResult by remember { mutableStateOf<HostsCheckResult?>(null) }
+                var isFixingHosts by remember { mutableStateOf(false) }
+                var hostsStatusMessage by remember { mutableStateOf<String?>(null) }
                 var isShizukuAvailable by remember { mutableStateOf(false) }
 
                 LaunchedEffect(Unit) {
@@ -133,6 +139,21 @@ class ComposeActivity : FragmentActivity() {
                                 isShizukuAvailable = AppInstaller.hasShizukuOrSui(this@ComposeActivity) && AppInstaller.hasShizukuPerm()
                                 showRootPrompt = true
                             }
+                        }
+                    }
+                }
+
+                // בדיקה מהירה של קובץ hosts במקביל (לא ממתין לפסק זמן של בדיקת עדכונים מ-GitHub)
+                LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) {
+                        val hostsCheck = HostsBlockerChecker.checkHosts(this@ComposeActivity)
+                        val dismissedHash = Preferences.getString(
+                            this@ComposeActivity,
+                            Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
+                            ""
+                        )
+                        if (hostsCheck.readable && hostsCheck.hasRequiredBlocks && hostsCheck.fingerprint != dismissedHash) {
+                            hostsCheckResult = hostsCheck
                         }
                     }
                 }
@@ -171,6 +192,63 @@ class ComposeActivity : FragmentActivity() {
                         onDismiss = {
                             showRootPrompt = false
                             Preferences.putBoolean(this@ComposeActivity, Preferences.PREFERENCE_ROOT_INSTALLER_PROMPTED, true)
+                        }
+                    )
+                }
+
+                // מציג אזהרת קובץ hosts רק אם אין דיאלוג עדכון או Root פתוח כרגע
+                val activeHostsCheck = hostsCheckResult
+                if (availableUpdate == null && !showRootPrompt && activeHostsCheck != null) {
+                    HostsCheckDialog(
+                        result = activeHostsCheck,
+                        isManualCheck = false,
+                        isFixing = isFixingHosts,
+                        statusMessage = hostsStatusMessage,
+                        onFixWithRoot = {
+                            if (isFixingHosts) return@HostsCheckDialog
+                            isFixingHosts = true
+                            hostsStatusMessage = null
+                            lifecycleScope.launch {
+                                val fixRes = withContext(Dispatchers.IO) {
+                                    HostsBlockerChecker.unblockHosts(this@ComposeActivity)
+                                }
+                                isFixingHosts = false
+                                hostsStatusMessage = fixRes.message
+                                fixRes.updatedCheck?.let { updated ->
+                                    hostsCheckResult = updated
+                                    if (updated.blockedEntries.isEmpty()) {
+                                        Preferences.putString(
+                                            this@ComposeActivity,
+                                            Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
+                                            ""
+                                        )
+                                    }
+                                }
+                                android.widget.Toast.makeText(
+                                    this@ComposeActivity,
+                                    fixRes.message,
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        },
+                        onRecheck = {
+                            lifecycleScope.launch {
+                                val rechecked = withContext(Dispatchers.IO) {
+                                    HostsBlockerChecker.checkHosts(this@ComposeActivity, forceCheckRoot = true)
+                                }
+                                hostsCheckResult = rechecked
+                            }
+                        },
+                        onDismiss = {
+                            if (activeHostsCheck.blockedEntries.isNotEmpty()) {
+                                Preferences.putString(
+                                    this@ComposeActivity,
+                                    Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
+                                    activeHostsCheck.fingerprint
+                                )
+                            }
+                            hostsCheckResult = null
+                            hostsStatusMessage = null
                         }
                     )
                 }

@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,7 +48,14 @@ import com.aurora.store.R
 import com.aurora.store.compose.composable.TopAppBar
 import com.aurora.store.compose.navigation.Destination
 import com.aurora.store.compose.preview.ThemePreviewProvider
+import android.widget.Toast
 import com.aurora.store.compose.ui.commons.ForceRestartDialog
+import com.aurora.store.compose.ui.dialog.HostsCheckDialog
+import com.aurora.store.util.HostsBlockerChecker
+import com.aurora.store.util.HostsCheckResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.aurora.store.util.CommonUtil
 import com.aurora.store.util.PackageUtil
 import com.aurora.store.util.Preferences
@@ -107,6 +115,61 @@ private fun ScreenContent(
     var showProxyDialog by remember { mutableStateOf(false) }
     var showVendingDialog by remember { mutableStateOf(false) }
     var showForceRestartDialog by remember { mutableStateOf(false) }
+    var isCheckingHosts by remember { mutableStateOf(false) }
+    var isFixingHosts by remember { mutableStateOf(false) }
+    var hostsCheckResult by remember { mutableStateOf<HostsCheckResult?>(null) }
+    var hostsStatusMessage by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun runHostsCheck() {
+        if (isCheckingHosts) return
+        isCheckingHosts = true
+        hostsStatusMessage = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                HostsBlockerChecker.checkHosts(context, forceCheckRoot = true)
+            }
+            isCheckingHosts = false
+            hostsCheckResult = res
+        }
+    }
+
+    hostsCheckResult?.let { hostsRes ->
+        HostsCheckDialog(
+            result = hostsRes,
+            isManualCheck = true,
+            isFixing = isFixingHosts,
+            statusMessage = hostsStatusMessage,
+            onFixWithRoot = {
+                if (isFixingHosts) return@HostsCheckDialog
+                isFixingHosts = true
+                hostsStatusMessage = null
+                scope.launch {
+                    val fixRes = withContext(Dispatchers.IO) {
+                        HostsBlockerChecker.unblockHosts(context)
+                    }
+                    isFixingHosts = false
+                    hostsStatusMessage = fixRes.message
+                    fixRes.updatedCheck?.let { updated ->
+                        hostsCheckResult = updated
+                        if (updated.blockedEntries.isEmpty()) {
+                            Preferences.putString(
+                                context,
+                                Preferences.PREFERENCE_HOSTS_CHECK_DISMISSED_HASH,
+                                ""
+                            )
+                        }
+                    }
+                    Toast.makeText(context, fixRes.message, Toast.LENGTH_LONG).show()
+                }
+            },
+            onRecheck = { runHostsCheck() },
+            onDismiss = {
+                hostsCheckResult = null
+                hostsStatusMessage = null
+            }
+        )
+    }
 
     if (showForceRestartDialog) {
         ForceRestartDialog(
@@ -171,6 +234,18 @@ private fun ScreenContent(
                     modifier = Modifier.clickable { showProxyDialog = true },
                     headlineContent = { Text(stringResource(R.string.pref_network_proxy_url)) },
                     supportingContent = { Text(stringResource(R.string.pref_network_proxy_desc)) }
+                )
+            }
+            item {
+                ListItem(
+                    modifier = Modifier.clickable { runHostsCheck() },
+                    headlineContent = { Text("בדיקת קובץ hosts") },
+                    supportingContent = {
+                        Text(
+                            if (isCheckingHosts) "בודק את קובץ ה-hosts..."
+                            else "וידוא שאין כתובות שחוסמות את Aurora (GitHub, Google Play, רשימה לבנה)"
+                        )
+                    }
                 )
             }
             item { HorizontalDivider() }
